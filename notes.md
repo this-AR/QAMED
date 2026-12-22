@@ -234,3 +234,13 @@ While the core pipeline (Docling, Hybrid Search, Qdrant Cloud, Groq streaming, C
 
 ### RAGAS on a Sample
 - **Decision:** `RAGAS_SAMPLE_RATE = 0.1`. Each evaluation uses several requests from a 100-a-day quota.
+
+### Doc Store Moved to a Private Dataset
+- **Problem:** `doc_store.db` holds the book's full text and was downloadable by anyone from the public GitHub repo and Space.
+- **Decision:** Untracked it. The app downloads `<collection>.db` from a private Hugging Face dataset at startup. Naming the file after the collection keeps sections and index in step, also on a rollback. A missing file stops the app, because SQLite would otherwise create an empty one.
+- **Tradeoff:** Older copies stay in git history until it is rewritten.
+
+### Gemini as Backup for Groq
+- **Problem:** Groq's 100 requests a day run out after 25 to 50 new questions.
+- **Decision:** Requests Groq rejects (limit, outage) go to `gemini-3.1-flash-lite`. In a live test it judged 7 of 7 guardrail answers correctly and streamed 8 of 8 answers in 2 to 15 s. The benchmark does not use it, so results never mix models.
+- **Tradeoff:** A smaller model writes those answers, and traces still name the Groq model.

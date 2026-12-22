@@ -54,30 +54,26 @@ def extract_subquestions(groq_client, model: str, query: str) -> list[str]:
 
 
 # ── Prompt Builder ────────────────────────────────────────────────────────────
-def build_prompt(subquery: str, parent_sections: list[dict], leaf_docs: list, prompt_version: str) -> tuple[str, str, str]:
+def format_context(sources: list[dict]) -> str:
+    """Number the sources for the LLM, in list order; the UI shows the same numbers."""
+    # The label matters: a section's own text may only say "Contents", not of what
+    return "\n".join(
+        f"[{i}] ({source.get('chapter')} > {source.get('section')}) " + source["text"].strip().replace("\n", " ")
+        for i, source in enumerate(sources, 1)
+    )
+
+
+def build_prompt(subquery: str, sources: list[dict], prompt_version: str) -> tuple[str, str, str]:
     """Build the system and user messages for the generation step.
 
     Returns: (system_msg, user_msg, resolved_version)
     """
-    context_blocks = []
-    
-    # We use parent sections for rich context
-    if parent_sections:
-        for i, parent in enumerate(parent_sections, 1):
-            passage = parent["text"].strip().replace("\n", " ")
-            context_blocks.append(f"[{i}] {passage}")
-    else:
-        # Fallback if no parents (e.g. legacy chunks or test data without parents)
-        for i, doc in enumerate(leaf_docs, 1):
-            passage = doc.page_content.strip().replace("\n", " ")
-            context_blocks.append(f"[{i}] {passage}")
-
     version = resolve_prompt_version(prompt_version)
     template = PROMPT_TEMPLATES[version]
 
     system_msg = template["system"]
     user_msg = template["user"].format(
-        sources=chr(10).join(context_blocks),
+        sources=format_context(sources),
         question=subquery,
     )
 

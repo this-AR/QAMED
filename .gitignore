@@ -20,3 +20,6 @@ context.md
 notes.md
 
 docs/
+
+# Full text of the textbook: lives in a private dataset, never in git
+data/*.db

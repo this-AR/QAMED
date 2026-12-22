@@ -28,6 +28,7 @@ from config import (
     BM25_TOP_K,
     RRF_K,
     MAX_PARENT_CONTEXT_TOKENS,
+    MIN_RERANK_SCORE,
 )
 from data.doc_store import DocumentStore
 
@@ -145,7 +146,8 @@ def retrieve(subquery: str, vectorstore, reranker, doc_store: DocumentStore,
              bm25_index, bm25_corpus: list, hybrid: bool, top_n: int = 6) -> tuple[list, list]:
     """Dense (+ BM25 and RRF if hybrid) → rerank → expand to parent sections.
 
-    Returns: (top_docs, parent_sections)
+    Returns: (top_docs, sources). Both are empty if the book doesn't cover the question.
+    `sources` order is the [n] citation numbering in the prompt and the UI.
     """
     dense_docs = vectorstore.similarity_search("query: " + subquery, k=DENSE_TOP_K)
     if hybrid:
@@ -153,14 +155,17 @@ def retrieve(subquery: str, vectorstore, reranker, doc_store: DocumentStore,
         candidates = rrf_fusion(dense_docs, sparse_docs, k=RRF_K)
     else:
         candidates = dense_docs
-    top_docs = rerank_docs(reranker, subquery, candidates, top_n=top_n)
-    parent_sections = expand_to_parents(top_docs, doc_store, MAX_PARENT_CONTEXT_TOKENS)
-    return top_docs, parent_sections
+    top_docs = rerank_docs(reranker, subquery, candidates, top_n=top_n, min_score=MIN_RERANK_SCORE)
+    sources = expand_to_parents(top_docs, doc_store, MAX_PARENT_CONTEXT_TOKENS)
+    return top_docs, sources
 
 
 # ── Reranking Helper ─────────────────────────────────────────────────────────
-def rerank_docs(reranker, query: str, docs: list, top_n: int | None = None) -> list:
-    """Rerank documents using the CrossEncoder and return sorted list."""
+def rerank_docs(reranker, query: str, docs: list, top_n: int | None = None, min_score: float | None = None) -> list:
+    """Rerank documents using the CrossEncoder and return sorted list.
+
+    Returns [] if even the best document scores below min_score.
+    """
     if not docs:
         return []
 
@@ -168,6 +173,8 @@ def rerank_docs(reranker, query: str, docs: list, top_n: int | None = None) -> l
         scores = reranker.predict(
             [(query, doc.page_content) for doc in docs]
         )
+        if min_score is not None and max(scores) < min_score:
+            return []
         ranked = [
             doc for doc, _ in
             sorted(zip(docs, scores), key=lambda x: x[1], reverse=True)
@@ -226,6 +233,13 @@ def truncate_parent(parent_text: str, leaf_offset: int, leaf_length: int, max_to
             
     return " ".join(sentences) if sentences else ""
 
+def _leaf_source(doc) -> dict:
+    """Use the chunk itself as a source when its parent section can't stand in for it."""
+    meta = doc.metadata
+    return {"parent_id": meta.get("parent_id"), "text": doc.page_content, "chapter": meta.get("chapter"),
+            "section": meta.get("section"), "book_pages": [meta["book_page"]] if "book_page" in meta else []}
+
+
 def expand_to_parents(leaf_docs: list, doc_store: DocumentStore, max_tokens: int = 3000) -> list:
     """Expand retrieved leaf chunks to their parent sections.
     
@@ -240,12 +254,10 @@ def expand_to_parents(leaf_docs: list, doc_store: DocumentStore, max_tokens: int
 
     for doc in leaf_docs:
         parent_id = doc.metadata.get("parent_id")
-        if not parent_id:
-            continue
         if parent_id in seen_parents:
             # The truncated window is centred on an earlier leaf and may not reach this one
             if parent_id in truncated_parents:
-                expanded.append({"parent_id": parent_id, "text": doc.page_content})
+                expanded.append(_leaf_source(doc))
             continue
 
         parent_data = doc_store.get_parent(parent_id)
@@ -262,7 +274,12 @@ def expand_to_parents(leaf_docs: list, doc_store: DocumentStore, max_tokens: int
                 )
                 truncated_parents.add(parent_id)
 
+            # The store keeps PDF page numbers; the chunk knows how they map to printed ones
+            page_shift = doc.metadata.get("book_page", 0) - doc.metadata.get("pdf_page", 0)
+            parent_data["book_pages"] = [p + page_shift for p in parent_data["pages"]]
             expanded.append(parent_data)
             seen_parents.add(parent_id)
+        else:
+            expanded.append(_leaf_source(doc))
             
     return expanded

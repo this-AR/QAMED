@@ -95,7 +95,12 @@ def stream_groq_answer(groq_client, model: str, system_msg: str, user_msg: str):
         stream=True,
     )
 
+    # gpt-oss sometimes cites as 【1†L1-L4】; hold those back until complete and show [1]
+    pending = ""
     for chunk in response:
-        delta = chunk.choices[0].delta.content
-        if delta:
-            yield delta
+        pending += chunk.choices[0].delta.content or ""
+        if pending and pending.rfind("【") <= pending.rfind("】"):
+            yield re.sub(r"【(\d+)[^】]*】", r"[\1]", pending)
+            pending = ""
+    if pending:
+        yield pending

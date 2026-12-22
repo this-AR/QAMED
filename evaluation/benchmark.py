@@ -7,9 +7,9 @@ from datetime import datetime
 # Make sure we can import from the parent directory
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from config import GROQ_MODEL, GROQ_API_KEY
+from config import GROQ_MODEL, GROQ_API_KEY, GUARDRAIL_MODEL
 from services.retrieval import load_models_and_clients, retrieve
-from services.llm import build_prompt, stream_groq_answer
+from services.llm import build_prompt, format_context, stream_groq_answer
 from services.guardrails import check_hallucination
 from evaluation.test_questions import TEST_QUESTIONS
 
@@ -57,17 +57,17 @@ def run_benchmark():
             parent_sections = hybrid_parents if is_hybrid else dense_parents
             retrieval_latency = t_hybrid_retrieval if is_hybrid else t_dense_retrieval
             # Same contexts the app passes to the guardrail and RAGAS
-            context_chunks = [p["text"] for p in parent_sections] if parent_sections else [doc.page_content for doc in top_docs]
+            context_chunks = [p["text"] for p in parent_sections]
             
             for prompt_ver in prompts:
                 print(f"Running config: {method} + {prompt_ver}")
-                sys_msg, usr_msg, resolved_version = build_prompt(query, parent_sections, top_docs, prompt_ver)
+                sys_msg, usr_msg, resolved_version = build_prompt(query, parent_sections, prompt_ver)
                 
                 t0 = time.time()
                 answer = "".join(list(stream_groq_answer(groq_client, GROQ_MODEL, sys_msg, usr_msg)))
                 gen_latency = time.time() - t0
                 
-                guardrail = check_hallucination(answer, [doc.page_content for doc in top_docs] + context_chunks, groq_client, GROQ_MODEL, embed_batch_fn=vectorstore.embeddings.embed_documents)
+                guardrail = check_hallucination(answer, format_context(parent_sections), groq_client, GUARDRAIL_MODEL)
                 
                 # RAGAS evaluation
                 dataset = Dataset.from_dict({

@@ -30,6 +30,7 @@ def calls(monkeypatch):
     vectorstore = SimpleNamespace(client=None, embeddings=None)
     monkeypatch.setattr(services.retrieval, "load_models_and_clients", lambda: (None, vectorstore, None, None, None, None))
     monkeypatch.setattr(services.retrieval, "retrieve", lambda *a: ([], calls["sources"]))
+    monkeypatch.setattr(services.llm, "with_gemini_fallback", lambda client: client)
     monkeypatch.setattr(services.llm, "extract_subquestions", lambda client, model, q: [q])
     monkeypatch.setattr(services.llm, "stream_groq_answer", stream)
     monkeypatch.setattr(services.guardrails, "check_hallucination", lambda *a: GuardrailResult(calls["labels"].pop(0), "why"))

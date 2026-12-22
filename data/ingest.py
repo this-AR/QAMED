@@ -35,7 +35,7 @@ from docling.document_converter import DocumentConverter, PdfFormatOption
 from docling.datamodel.pipeline_options import PdfPipelineOptions
 from docling.datamodel.base_models import InputFormat
 from docling.backend.pypdfium2_backend import PyPdfiumDocumentBackend
-from docling_core.types.doc import SectionHeaderItem
+from docling_core.types.doc import DocItemLabel, GroupItem, ListGroup, SectionHeaderItem, TableData
 from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_qdrant import QdrantVectorStore
 from qdrant_client import QdrantClient
@@ -612,17 +612,25 @@ def clean_all(qdrant_client, collection_name, doc_store):
 
 
 def zero_page_origin(src: str, dest: str) -> None:
-    """Copy a PDF, moving every page's origin to (0, 0).
+    """Copy a PDF, moving every page's origin to (0, 0) and turning sideways pages upright.
 
     Docling's PyPdfium backend ignores the page box origin. This book's pages start
     at (21, 21), so text was read 1-2 lines away from the layout: headings became
     body sentences and the real headings landed in the previous section.
+    It ignores page rotation too, which garbled the tables printed sideways.
     """
     pdf = pdfium.PdfDocument(src)
     for page in pdf:
         left, bottom, right, top = page.get_cropbox()
         width, height = right - left, top - bottom
         shift = pdfium_c.FS_MATRIX(1, 0, 0, 1, -left, -bottom)
+        if page.get_rotation() == 90:
+            shift = pdfium_c.FS_MATRIX(0, -1, 1, 0, -bottom, right)
+            width, height = height, width
+        elif page.get_rotation() == 270:
+            shift = pdfium_c.FS_MATRIX(0, 1, -1, 0, top, -left)
+            width, height = height, width
+        page.set_rotation(0)
         if not pdfium_c.FPDFPage_TransFormWithClip(page, shift, pdfium_c.FS_RECTF(0, height, width, 0)):
             raise RuntimeError("Could not move the page origin")
         page.set_mediabox(0, 0, width, height)
@@ -646,11 +654,64 @@ def heading_level(textpage, bbox, text: str) -> int:
     return 4 if level == 3 and not text.split("(")[0].isupper() else level
 
 
+def split_interrupted_lists(dl_doc) -> None:
+    """Put list items back below a "Roof: ... Floor: ..." block that interrupts their list.
+
+    Docling keeps adding to the list it started before the block, so the items that
+    belong under "Floor:" came out above it, as part of the posterior wall.
+    """
+    position = lambda ref: int(ref.cref.split("/")[-1])  # texts are numbered in reading order
+    texts = lambda group: [ref for ref in group.children if ref.cref.startswith("#/texts/")]
+    current = None
+    i = 0
+    while i < len(dl_doc.body.children):  # grows while lists are split
+        node = dl_doc.body.children[i].resolve(dl_doc)
+        i += 1
+        if isinstance(node, ListGroup):
+            current = node
+        elif current and isinstance(node, GroupItem) and texts(node):
+            late = [ref for ref in texts(current) if position(ref) > position(texts(node)[0])]
+            if late:
+                rest = dl_doc.insert_list_group(sibling=node, name="list", after=True)
+                current.children = [ref for ref in current.children if ref not in late]
+                rest.children = late
+                for ref in late:
+                    ref.resolve(dl_doc).parent = rest.get_ref()
+
+
+def reread_table(dl_doc, table, textpage, page_height: float) -> int:
+    """Re-read each cell with a little margin; Docling's boxes clip words ("cana").
+
+    If the words still don't match the page, the grid is wrong (it once gave the greater
+    trochanter another bone's age), so the printed text replaces it. Returns how many differ.
+    """
+    def read(bbox, dx=0, dy=0):
+        box = bbox.to_bottom_left_origin(page_height)
+        text = textpage.get_text_bounded(box.l - dx, box.b - dy, box.r + dx, box.t + dy)
+        return re.sub(r"[\x00-\x09\x0b-\x1f]", " ", text)  # bullets come out as \x02
+
+    words = lambda text: Counter(re.findall(r"[a-z]+", text.lower()))
+    found = Counter()
+    for cell in table.data.table_cells:
+        if cell.bbox:
+            cell.text = " ".join(read(cell.bbox, 4, 1).split())
+            found += words(cell.text)
+    printed = read(table.prov[0].bbox)
+    differing = ((words(printed) - found) + (found - words(printed))).total()
+    if differing > 3:  # up to 3 are stray letters from a neighbouring cell
+        text = "\n".join(" ".join(line.split()) for line in printed.splitlines() if line.strip())
+        dl_doc.insert_text(sibling=table, label=DocItemLabel.TEXT, text=text, prov=table.prov[0], after=True)
+        table.data = TableData()  # keeps the caption
+    return differing
+
+
 def load_pdf(pdf_path: str, chapters: list[tuple[int, int]]) -> list:
     """Parse the chapters (page ranges) with Docling and return its layout-aware chunks."""
     # Accelerated processing for large medical PDFs
     pipeline_options = PdfPipelineOptions()
     pipeline_options.accelerator_options.num_threads = 1
+    # PyPdfium returns whole lines, so matching them to cells put "Present Absent" in one column
+    pipeline_options.table_structure_options.do_cell_matching = False
     
     converter = DocumentConverter(
         allowed_formats=[InputFormat.PDF],
@@ -673,11 +734,17 @@ def load_pdf(pdf_path: str, chapters: list[tuple[int, int]]) -> list:
         for page_range in chapters:
             print(f"  pages {page_range[0]}-{page_range[1]}", flush=True)
             dl_doc = converter.convert(fixed_pdf, page_range=page_range).document
+            split_interrupted_lists(dl_doc)
             for item in dl_doc.texts:
                 if isinstance(item, SectionHeaderItem) and item.prov:
                     page = pdf[item.prov[0].page_no - 1]
                     bbox = item.prov[0].bbox.to_bottom_left_origin(page.get_height())
                     item.level = heading_level(page.get_textpage(), bbox, item.text)
+            for table in dl_doc.tables:
+                page_no = table.prov[0].page_no
+                page = pdf[page_no - 1]
+                if differing := reread_table(dl_doc, table, page.get_textpage(), page.get_height()):
+                    print(f"  check the table on PDF page {page_no}: {differing} words differ", flush=True)
             docs += [
                 Document(page_content=chunk.text, metadata={"dl_meta": chunk.meta.export_json_dict()})
                 for chunk in chunker.chunk(dl_doc)

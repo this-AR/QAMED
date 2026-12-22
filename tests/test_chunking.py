@@ -163,3 +163,59 @@ def test_hierarchical_chunk_groups_by_docling_headings(tmp_path, monkeypatch):
     assert by_text["It passes through the wall."]["parent_id"] != by_text["Hernia occurs through the canal."]["parent_id"]
     # Textbook text is stored verbatim (no coreference rewriting)
     assert "It passes through the wall." in by_text
+
+def test_repeated_headings_stay_separate_and_name_their_topic(tmp_path, monkeypatch):
+    """"Boundaries" of two structures in one chapter must not merge into one section."""
+    import data.ingest as ingest
+    monkeypatch.setattr(ingest, "get_rotator", lambda: None)
+    store = DocumentStore(str(tmp_path / "rep.db"))
+    docs = [
+        _docling_doc(f"{head}\n{text}", 64, [head]) for head, text in [
+            ("FEMORAL CANAL", "It is a fascial tube."), ("Boundaries", "Lacunar ligament."),
+            ("INGUINAL CANAL", "It is a passage."), ("Boundaries", "Conjoint tendon."),
+            ("SPERMATIC CORD", "It is a cord."), ("BOUNDARIES", "None."),
+        ]
+    ]
+    chunks = ingest.hierarchical_chunk(docs, "book.pdf", store)
+    sections = [c.metadata["section"] for c in chunks]
+    assert sections[1] == "FEMORAL CANAL: Boundaries" and sections[3] == "INGUINAL CANAL: Boundaries"
+    assert len({c.metadata["parent_id"] for c in chunks}) == 6
+
+
+def test_reingest_deletes_only_this_books_chunks(tmp_path):
+    from langchain_core.embeddings import DeterministicFakeEmbedding
+    from langchain_qdrant import QdrantVectorStore
+    from qdrant_client import QdrantClient
+    from data.ingest import ensure_collection, reingest_book
+
+    client = QdrantClient(":memory:")
+    ensure_collection(client, "c", 8)
+    vs = QdrantVectorStore(client=client, collection_name="c", embedding=DeterministicFakeEmbedding(size=8))
+    vs.add_documents([Document(page_content=b, metadata={"book_name": b}) for b in ("A.pdf", "B.pdf")])
+    reingest_book(client, "c", "A.pdf", DocumentStore(str(tmp_path / "r.db")))
+    assert [p.payload["page_content"] for p in client.scroll("c")[0]] == ["B.pdf"]
+
+
+def test_zero_page_origin_moves_text_with_the_page(tmp_path):
+    """Text must sit at the same place relative to the page corner after the shift."""
+    import pypdfium2 as pdfium
+    import pypdfium2.raw as c
+    from data.ingest import zero_page_origin
+
+    src, dest = str(tmp_path / "in.pdf"), str(tmp_path / "out.pdf")
+    pdf = pdfium.PdfDocument.new()
+    page = pdf.new_page(200, 300)
+    text = c.FPDFPageObj_NewTextObj(pdf, b"Helvetica", 12)
+    chars = (c.FPDF_WCHAR * 6)(*map(ord, "canal"), 0)
+    c.FPDFText_SetText(text, chars)
+    c.FPDFPageObj_Transform(text, 1, 0, 0, 1, 71, 121)
+    c.FPDFPage_InsertObject(page, text)
+    page.set_mediabox(21, 21, 221, 321)
+    page.gen_content()
+    pdf.save(src)
+
+    zero_page_origin(src, dest)
+    out = pdfium.PdfDocument(dest)[0]
+    assert out.get_mediabox() == (0, 0, 200, 300)
+    left, bottom, *_ = out.get_textpage().get_charbox(0, loose=True)
+    assert abs(left - 50) < 2 and abs(bottom - 100) < 5

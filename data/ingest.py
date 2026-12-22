@@ -11,17 +11,21 @@ Usage:
 
 import argparse
 import os
+import tempfile
 import uuid
 import hashlib
 import json
 import threading
 import time as _time
 import concurrent.futures
+from collections import Counter
 from tqdm import tqdm
 from tenacity import retry, stop_after_attempt, wait_exponential
 from groq import Groq
 import google.generativeai as genai
 
+import pypdfium2 as pdfium
+import pypdfium2.raw as pdfium_c
 import pysbd
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_docling.loader import DoclingLoader, ExportType
@@ -170,7 +174,7 @@ class APIKeyRotator:
                 if provider == "groq":
                     client = Groq(api_key=key)
                     client.chat.completions.create(
-                        model="llama-3.3-70b-versatile",
+                        model="openai/gpt-oss-20b",
                         messages=[{"role": "user", "content": "Say OK"}],
                         max_tokens=5,
                     )
@@ -189,11 +193,11 @@ class APIKeyRotator:
     def _call_groq(self, key: str, prompt: str) -> str:
         client = Groq(api_key=key)
         resp = client.chat.completions.create(
-            model="llama-3.3-70b-versatile",
+            model="openai/gpt-oss-20b",
             messages=[{"role": "user", "content": prompt}],
             temperature=0.0,
             response_format={"type": "json_object"},
-            max_tokens=300,
+            max_tokens=1024,  # headroom: reasoning models spend tokens before answering
         )
         return resp.choices[0].message.content.strip()
 
@@ -341,10 +345,22 @@ def extract_book_page(doc) -> int:
         return sorted(list(pages))[0]
     return doc.metadata.get("page", 1)
 
+def doc_heading(doc) -> str | None:
+    """Docling consumes heading items and attaches the heading path to each chunk."""
+    headings = doc.metadata.get("dl_meta", {}).get("headings")
+    return headings[-1].strip() if headings else None
+
+
 def hierarchical_chunk(docs, book_name: str, doc_store: DocumentStore) -> list:
-    chapter = "Unknown Chapter"
     section = "Unknown Section"
-    
+    topic = prev_heading = prev_chapter = parent_id = None
+
+    # Headings used in many places ("Boundaries", "CONTENTS") mean nothing on their
+    # own, so they are stored as "<last specific heading>: Boundaries"
+    runs = [h for h, prev in zip(map(doc_heading, docs), [None, *map(doc_heading, docs)]) if h and h != prev]
+    generic = {h for h, n in Counter(h.lower() for h in runs).items() if n >= 3}
+    section_counts = Counter()
+
     # Group elements into sections
     sections_dict = {}
     
@@ -356,13 +372,20 @@ def hierarchical_chunk(docs, book_name: str, doc_store: DocumentStore) -> list:
         pdf_page = extract_book_page(doc)
         chapter = get_chapter_by_page(pdf_page)
 
-        # Docling consumes heading items and attaches the heading path to each chunk
-        headings = doc.metadata.get("dl_meta", {}).get("headings")
-        if headings:
-            section = headings[-1].strip()
+        heading = doc_heading(doc) or prev_heading
+        if parent_id is None or heading != prev_heading or chapter != prev_chapter:
+            if chapter != prev_chapter:
+                topic = None
+            if heading and heading.lower() in generic:
+                section = f"{topic}: {heading}" if topic else heading
+            elif heading:
+                section = topic = heading
+            prev_heading, prev_chapter = heading, chapter
 
-        parent_id = make_parent_id(book_name, chapter, section)
-        if parent_id not in sections_dict:
+            # The same heading can come back later in a chapter; keep those sections apart
+            section_counts[chapter, section] += 1
+            n = section_counts[chapter, section]
+            parent_id = make_parent_id(book_name, chapter, section if n == 1 else f"{section}#{n}")
             sections_dict[parent_id] = {
                 'chapter': chapter,
                 'section': section,
@@ -484,6 +507,8 @@ def hierarchical_chunk(docs, book_name: str, doc_store: DocumentStore) -> list:
                     context = generate_chunk_context(parent_text, doc.page_content)
                     if context and isinstance(context, dict):
                         breadcrumbs = context.get("breadcrumbs", "")
+                        if isinstance(breadcrumbs, list):
+                            breadcrumbs = " > ".join(map(str, breadcrumbs))
                         summary = context.get("summary", "")
                         
                         # Prepend hierarchical breadcrumbs and summary to content
@@ -532,7 +557,7 @@ def ensure_collection(client, collection_name, vector_size):
     try:
         client.create_payload_index(
             collection_name=collection_name,
-            field_name="book_name",
+            field_name="metadata.book_name",  # LangChain nests metadata in the payload
             field_schema="keyword"
         )
     except Exception:
@@ -541,18 +566,16 @@ def ensure_collection(client, collection_name, vector_size):
 def reingest_book(qdrant_client, collection_name, book_name, doc_store):
     """Delete all existing chunks for this book before inserting fresh."""
     print(f"Deleting existing Qdrant points for book: {book_name}")
-    try:
-        qdrant_client.delete(
-            collection_name=collection_name,
-            points_selector=FilterSelector(
-                filter=Filter(must=[
-                    FieldCondition(key="book_name", match=MatchValue(value=book_name))
-                ])
-            )
+    # Not caught: carrying on after a failed delete would leave duplicate chunks
+    qdrant_client.delete(
+        collection_name=collection_name,
+        points_selector=FilterSelector(
+            filter=Filter(must=[
+                FieldCondition(key="metadata.book_name", match=MatchValue(value=book_name))
+            ])
         )
-    except Exception as e:
-        print(f"No existing points found or error during deletion: {e}")
-        
+    )
+
     print(f"Clearing existing doc store entries for book: {book_name}")
     doc_store.clear_book(book_name)
 
@@ -566,6 +589,53 @@ def clean_all(qdrant_client, collection_name, doc_store):
         
     print("Clearing doc store...")
     doc_store.clear()
+
+
+def zero_page_origin(src: str, dest: str) -> None:
+    """Copy a PDF, moving every page's origin to (0, 0).
+
+    Docling's PyPdfium backend ignores the page box origin. This book's pages start
+    at (21, 21), so text was read 1-2 lines away from the layout: headings became
+    body sentences and the real headings landed in the previous section.
+    """
+    pdf = pdfium.PdfDocument(src)
+    for page in pdf:
+        left, bottom, right, top = page.get_cropbox()
+        width, height = right - left, top - bottom
+        shift = pdfium_c.FS_MATRIX(1, 0, 0, 1, -left, -bottom)
+        if not pdfium_c.FPDFPage_TransFormWithClip(page, shift, pdfium_c.FS_RECTF(0, height, width, 0)):
+            raise RuntimeError("Could not move the page origin")
+        page.set_mediabox(0, 0, width, height)
+        page.set_cropbox(0, 0, width, height)
+    pdf.save(dest)
+    pdf.close()
+
+
+def load_pdf(pdf_path: str, page_range: tuple[int, int]) -> list:
+    """Parse the pages with Docling and return its layout-aware chunks."""
+    # Accelerated processing for large medical PDFs
+    pipeline_options = PdfPipelineOptions()
+    pipeline_options.accelerator_options.num_threads = 1
+    
+    converter = DocumentConverter(
+        allowed_formats=[InputFormat.PDF],
+        format_options={
+            InputFormat.PDF: PdfFormatOption(
+                pipeline_options=pipeline_options,
+                backend=PyPdfiumDocumentBackend
+            )
+        }
+    )
+
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        fixed_pdf = os.path.join(tmp, os.path.basename(pdf_path))
+        zero_page_origin(pdf_path, fixed_pdf)
+        return DoclingLoader(
+            file_path=fixed_pdf,
+            export_type=ExportType.DOC_CHUNKS,
+            converter=converter,
+            convert_kwargs={"page_range": page_range},
+        ).load()
 
 
 def parse_args():
@@ -597,28 +667,10 @@ def main():
 
     embedding_model = HuggingFaceEmbeddings(model_name=EMBEDDING_MODEL_NAME)
 
-    print("Loading and extracting PDF with Docling...")
-    
-    # Accelerated processing for large medical PDFs
-    pipeline_options = PdfPipelineOptions()
-    pipeline_options.accelerator_options.num_threads = 1
-    
-    converter = DocumentConverter(
-        allowed_formats=[InputFormat.PDF],
-        format_options={
-            InputFormat.PDF: PdfFormatOption(
-                pipeline_options=pipeline_options,
-                backend=PyPdfiumDocumentBackend
-            )
-        }
-    )
-
-    loader = DoclingLoader(
-        file_path=args.pdf,
-        export_type=ExportType.DOC_CHUNKS,
-        converter=converter
-    )
-    docs = loader.load()
+    # Pages outside the chapters (front matter, MCQs, index) are noise in search results
+    page_range = (min(a for a, _ in CHAPTER_MAP), max(b for _, b in CHAPTER_MAP))
+    print(f"Loading and extracting PDF pages {page_range[0]}-{page_range[1]} (from CHAPTER_MAP) with Docling...")
+    docs = load_pdf(args.pdf, page_range)
 
     # Delete only after the slow, crash-prone parse, so a failure leaves the live book intact
     if args.force:

@@ -1,8 +1,10 @@
 """retrieve() pipeline and truncate_parent, using fakes (no Qdrant/models needed)."""
+import pytest
 from rank_bm25 import BM25Okapi
 from langchain_core.documents import Document
 
 from data.doc_store import DocumentStore
+from services import retrieval
 from services.retrieval import retrieve, truncate_parent, token_length
 
 
@@ -109,3 +111,23 @@ def test_citation_numbers_match_displayed_sources(tmp_path):
     assert "[1] (Groin > Contents) text a" in prompt and "**[1] Groin › Contents** (pp. 49–50)" in shown
     assert "[2] (Groin > Femoral Sheath) text b" in prompt and "**[2] Groin › Femoral Sheath** (p. 47)" in shown
     assert "[3] (Groin > Lost) leaf" in prompt and "**[3] Groin › Lost** (p. 55)" in shown  # parent missing from store
+
+
+def test_doc_store_comes_from_the_dataset_when_configured(tmp_path, monkeypatch):
+    path = str(tmp_path / "remote.db")
+    DocumentStore(path).store_parent("p1", {"book_name": "b", "text": "canal"})
+    asked = []
+    monkeypatch.setattr(retrieval, "DOC_STORE_REPO", "me/books")
+    monkeypatch.setattr(retrieval, "COLLECTION_NAME", "docs_v3")
+    monkeypatch.setattr(retrieval, "hf_hub_download", lambda *a, **kw: asked.append((a, kw)) or path)
+    assert retrieval.open_doc_store().get_parent("p1")["text"] == "canal"
+    assert asked == [(("me/books", "docs_v3.db"), {"repo_type": "dataset"})]
+
+
+def test_missing_doc_store_stops_the_app_instead_of_creating_an_empty_one(tmp_path, monkeypatch):
+    missing = tmp_path / "none.db"
+    monkeypatch.setattr(retrieval, "DOC_STORE_REPO", None)
+    monkeypatch.setattr(retrieval, "DOC_STORE_PATH", str(missing))
+    with pytest.raises(ValueError, match="DOC_STORE_REPO"):
+        retrieval.open_doc_store()
+    assert not missing.exists()

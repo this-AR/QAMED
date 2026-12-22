@@ -1,33 +1,37 @@
-"""Cosine guardrail tier, using a fake batch embedder (no model or LLM needed)."""
+"""Guardrail verdict handling, using a fake Groq client (no LLM needed)."""
+from types import SimpleNamespace
+
+import pytest
+
 from services.guardrails import check_hallucination
 
 
-def test_cosine_guardrail_embeds_in_one_batch():
-    calls = []
-
-    def embed_batch(texts):
-        calls.append(list(texts))
-        return [[1.0, 0.0] if "kidney" in t else [0.0, 1.0] for t in texts]
-
-    answer = "The kidney filters blood through the nephrons. The kidney also regulates electrolytes."
-    result = check_hallucination(answer, ["The kidney filters blood."], None, "model", embed_batch_fn=embed_batch)
-
-    assert result.is_grounded and result.method == "cosine"
-    assert len(calls) == 1 and len(calls[0]) == 3  # 1 context + 2 sentences
+def _groq(reply=None, error=None):
+    def create(**kwargs):
+        if error:
+            raise error
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=reply))])
+    return SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
 
 
-def test_failed_llm_fallback_is_not_grounded():
-    """Grey-zone score + Groq error (e.g. 429) must not pass as grounded."""
-    class FailingGroq:
-        class chat:
-            class completions:
-                @staticmethod
-                def create(**kwargs):
-                    raise RuntimeError("429 rate limited")
+@pytest.mark.parametrize("reply, label", [
+    ("GROUNDED\nAll claims are in source 1.", "GROUNDED"),
+    ("**HALLUCINATED**\nThe aorta is not mentioned.", "HALLUCINATED"),
+    ("", "UNVERIFIED"),    # reasoning used up the whole token budget
+    (None, "UNVERIFIED"),
+    ("I am not sure.", "UNVERIFIED"),
+])
+def test_verdict_from_reply(reply, label):
+    result = check_hallucination("The kidney filters blood.", "[1] The kidney filters blood.", _groq(reply), "m")
+    assert result.label == label
+    assert result.is_grounded == (label == "GROUNDED")
 
-    # Cosine 0.3 sits between LOW (0.18) and HIGH (0.45), so the LLM fallback runs
-    embed_batch = lambda texts: [[1.0, 0.0]] + [[0.3, 0.954]] * (len(texts) - 1)
-    answer = "The kidney filters blood through the nephrons every single day."
-    result = check_hallucination(answer, ["The kidney filters blood."], FailingGroq(), "model", embed_batch_fn=embed_batch)
 
-    assert not result.is_grounded and result.label == "UNVERIFIED"
+def test_failed_check_is_not_grounded():
+    """A Groq error (e.g. 429) must not pass as grounded."""
+    result = check_hallucination("The kidney filters blood.", "[1] x", _groq(error=RuntimeError("429")), "m")
+    assert result.label == "UNVERIFIED" and not result.is_grounded
+
+
+def test_empty_answer_is_not_grounded():
+    assert not check_hallucination(" ", "[1] x", _groq("GROUNDED"), "m").is_grounded

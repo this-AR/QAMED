@@ -103,7 +103,7 @@ GROQ_MODEL=openai/gpt-oss-120b
 PROMPT_VERSION=v3
 ```
 
-Optional settings (defaults in `config.py`): `GUARDRAIL_MODEL`, `MIN_RERANK_SCORE` (raise it to decline more questions), `RAGAS_SAMPLE_RATE` (share of live answers scored; each one costs several Groq requests).
+Optional settings (defaults in `config.py`): `GEMINI_API_KEY` (answers through Gemini when Groq is over its limit or down), `DOC_STORE_REPO` (read the textbook sections from a private Hugging Face dataset instead of `data/doc_store.db`), `GUARDRAIL_MODEL`, `MIN_RERANK_SCORE` (raise it to decline more questions), `RAGAS_SAMPLE_RATE` (share of live answers scored; each one costs several Groq requests).
 
 ## Usage
 
@@ -132,7 +132,11 @@ Upon startup, the app will connect to Qdrant, download your chunks, and dynamica
 1. Create a new **Streamlit** Space.
 2. Push this repository to your Space.
 3. Configure your **Secrets** in the Space settings (`QDRANT_URL`, `QDRANT_API_KEY`, `GROQ_API_KEY`).
-4. Ensure your local `data/doc_store.db` is committed to Git (do not add it to `.gitignore`!) so the HF Space can access the parent sections.
+4. Upload the textbook sections to a **private** dataset. They are the book's full text, so never commit `data/doc_store.db`. Name the file after the Qdrant collection:
+   ```bash
+   hf upload <user>/<dataset> data/doc_store.db medical_documents_v3.db --repo-type dataset --private
+   ```
+5. Add two more secrets: `DOC_STORE_REPO` (`<user>/<dataset>`) and `HF_TOKEN` (a token that can read that dataset). Repeat the upload and restart the Space after each ingest.
 
 ## 📝 Third-Party Licenses
 | Component | Author | License |

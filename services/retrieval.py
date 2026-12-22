@@ -5,9 +5,11 @@ Handles model/client initialization, document retrieval, reranking,
 and parent-child context expansion.
 """
 
+import os
 import re
 
 from groq import Groq
+from huggingface_hub import hf_hub_download
 from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_qdrant import QdrantVectorStore
 from qdrant_client import QdrantClient
@@ -24,6 +26,7 @@ from config import (
     COLLECTION_NAME,
     EMBEDDING_MODEL_NAME,
     DOC_STORE_PATH,
+    DOC_STORE_REPO,
     DENSE_TOP_K,
     BM25_TOP_K,
     RRF_K,
@@ -43,6 +46,17 @@ def token_length(text: str) -> int:
 
 
 # ── Model + Client Loading ───────────────────────────────────────────────────
+def open_doc_store() -> DocumentStore:
+    """Open the parent sections, from the private HF dataset if one is configured."""
+    if DOC_STORE_REPO:
+        # Named after the collection, so the sections always match the index in use
+        return DocumentStore(hf_hub_download(DOC_STORE_REPO, f"{COLLECTION_NAME}.db", repo_type="dataset"))
+    # SQLite would create an empty file here, and answers would quietly lose their context
+    if not os.path.exists(DOC_STORE_PATH):
+        raise ValueError(f"No textbook sections at {DOC_STORE_PATH}. Set DOC_STORE_REPO and HF_TOKEN, or run the ingest.")
+    return DocumentStore(DOC_STORE_PATH)
+
+
 def load_models_and_clients():
     """Initialize and cache all external clients and models.
 
@@ -70,7 +84,7 @@ def load_models_and_clients():
         embedding=embedding_model,
     )
     
-    doc_store = DocumentStore(DOC_STORE_PATH)
+    doc_store = open_doc_store()
 
     # Build BM25 index at startup (always loaded for A/B testing)
     bm25_index, bm25_corpus = build_bm25_index(qdrant_client, COLLECTION_NAME)

@@ -1,5 +1,6 @@
 streamlit==1.55.0
 groq==0.37.1
+openai==2.41.1
 python-dotenv==1.2.2
 langchain==1.2.13
 langchain-community==0.4.1

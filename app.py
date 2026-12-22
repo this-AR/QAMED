@@ -8,19 +8,22 @@ v1.5 additions wired here:
   - Two-level cache (exact + semantic) before any pipeline work
   - Output guardrail (hallucination check) after generation
   - Langfuse tracing around all LLM calls
-  - Async RAGAS evaluation after each subquery answer
+  - Async RAGAS evaluation of a sample of answers (RAGAS_SAMPLE_RATE)
 """
 
+import random
 import time
 from datetime import datetime, timezone
 
 import streamlit as st
 from groq import APIError
 
-from config import GROQ_MODEL, DEFAULT_PROMPT_VERSION, USE_HYBRID_SEARCH
+from config import (
+    COLLECTION_NAME, DEFAULT_PROMPT_VERSION, GROQ_MODEL, GUARDRAIL_MODEL, RAGAS_SAMPLE_RATE, USE_HYBRID_SEARCH,
+)
 from prompts import PROMPT_TEMPLATES, resolve_prompt_version
 
-from services.llm import extract_subquestions, build_prompt, stream_groq_answer
+from services.llm import extract_subquestions, build_prompt, format_context, stream_groq_answer
 from services.retrieval import load_models_and_clients, retrieve
 from services.cache import check_cache, store_in_cache, CacheResult
 from services.guardrails import check_hallucination
@@ -29,11 +32,13 @@ from services.observability import get_tracer, Timer
 from evaluation.ragas_eval import run_eval_async
 
 from ui.components import (
+    format_sources,
     render_sources,
     render_rating,
     render_run_history,
     render_cache_badge,
     render_guardrail_badge,
+    render_not_covered,
     render_ragas_scores,
 )
 
@@ -41,7 +46,7 @@ from ui.components import (
 # ── Page Config ───────────────────────────────────────────────────────────────
 st.set_page_config(page_title="QAMed — Medical Assistant", layout="wide")
 st.title("QAMed — Medical RAG Assistant")
-st.caption("Streamed answers grounded in MBBS textbook chunks.")
+st.caption("Streamed answers grounded in MBBS textbook chunks. A study aid, not medical advice.")
 
 # ── Session State Init ────────────────────────────────────────────────────────
 if "ratings" not in st.session_state:
@@ -108,31 +113,33 @@ def render_active_response(data: dict):
         if c.sources_text:
             with st.expander("Sources (cached)"):
                 st.markdown(c.sources_text)
-        render_rating(0, data["query"], data.get("trace_id"))
+        render_rating(0, data["query"], c.answer, _qdrant_client, data.get("trace_id"))
         st.caption(f"Returned from cache in {data['elapsed']:.2f}s")
     else:
         for item in data.get("subquery_data", []):
             st.subheader(f"Subquestion {item['idx']}: {item['subquery']}")
-            if item.get("ab_testing"):
+            if not item["sources"]:
+                render_not_covered()
+            elif item.get("ab_testing"):
                 col_hybrid, col_dense = st.columns(2)
                 with col_hybrid:
                     st.markdown("#### 🔵 Hybrid (BM25 + Dense + RRF)")
                     st.markdown(item["hybrid_text"])
-                    render_sources(item["hybrid_top"])
+                    render_sources(item["sources"])
                 with col_dense:
                     st.markdown("#### 🟢 Pure Dense")
                     st.markdown(item["dense_text"])
-                    render_sources(item["dense_top"])
+                    render_sources(item["dense_sources"])
                 st.caption(f"Prompt version used: {item['used_prompt_version']}")
-                render_rating(item["idx"], item["subquery"], item.get("trace_id"))
+                render_rating(item["idx"], item["subquery"], item["answer_text"], _qdrant_client, item.get("trace_id"))
             else:
                 st.markdown(item["answer_text"])
                 if item.get("guardrail"):
                     g = item["guardrail"]
-                    render_guardrail_badge(g.is_grounded, g.explanation)
+                    render_guardrail_badge(g.label, g.explanation)
                 st.caption(f"Prompt version used: {item['used_prompt_version']}")
-                render_rating(item["idx"], item["subquery"], item.get("trace_id"))
-                render_sources(item["top_docs"])
+                render_rating(item["idx"], item["subquery"], item["answer_text"], _qdrant_client, item.get("trace_id"))
+                render_sources(item["sources"])
                 ragas_key = item.get("ragas_key")
                 if ragas_key:
                     render_ragas_scores(st.session_state["ragas_results"].get(ragas_key))
@@ -162,7 +169,7 @@ active_prompt_version = st.selectbox(
 st.caption(f"Active prompt version: {active_prompt_version}")
 
 # Settings that change the answer — cached answers only match the same variant
-cache_variant = f"{active_prompt_version}|decomp={use_decomposition}|hybrid={USE_HYBRID_SEARCH}"
+cache_variant = f"{COLLECTION_NAME}|{active_prompt_version}|decomp={use_decomposition}|hybrid={USE_HYBRID_SEARCH}"
 
 
 # ── Main Query Handler ────────────────────────────────────────────────────────
@@ -173,7 +180,10 @@ if st.button("Ask", type="primary") and query.strip():
         trace_id = getattr(trace, "trace_id", None) if trace else None
 
         # ── Level 1 & 2: Cache check ──────────────────────────────────────
-        cache_result: CacheResult | None = check_cache(query, cache_variant, _embed_query, _qdrant_client)
+        # An A/B run needs two fresh answers, so it never reads the cache
+        cache_result: CacheResult | None = (
+            None if ab_testing else check_cache(query, cache_variant, _embed_query, _qdrant_client)
+        )
 
         if cache_result is not None:
             st.session_state["prompt_runs"].append(
@@ -227,53 +237,47 @@ if st.button("Ask", type="primary") and query.strip():
                 for idx, subquery in enumerate(subqueries, start=1):
                     st.subheader(f"Subquestion {idx}: {subquery}")
 
+                    _, sources = _retrieve(subquery, hybrid=ab_testing or USE_HYBRID_SEARCH)
+                    if not sources:
+                        render_not_covered()
+                        subquery_data.append({"idx": idx, "subquery": subquery, "sources": []})
+                        continue
+
                     # ── A/B Testing Mode ──────────────────────────────────────────
                     if ab_testing:
                         col_hybrid, col_dense = st.columns(2)
 
                         with col_hybrid:
                             st.markdown("#### 🔵 Hybrid (BM25 + Dense + RRF)")
-                            hybrid_top, hybrid_parents = _retrieve(subquery, hybrid=True)
-                            h_sys, h_usr, h_ver = build_prompt(subquery, hybrid_parents, hybrid_top, active_prompt_version)
+                            h_sys, h_usr, h_ver = build_prompt(subquery, sources, active_prompt_version)
                             h_text = st.write_stream(_stream_answer(h_sys, h_usr))
-                            render_sources(hybrid_top)
+                            render_sources(sources)
 
                         with col_dense:
                             st.markdown("#### 🟢 Pure Dense")
-                            dense_top, dense_parents = _retrieve(subquery, hybrid=False)
-                            d_sys, d_usr, d_ver = build_prompt(subquery, dense_parents, dense_top, active_prompt_version)
+                            _, dense_sources = _retrieve(subquery, hybrid=False)
+                            d_sys, d_usr, d_ver = build_prompt(subquery, dense_sources, active_prompt_version)
                             d_text = st.write_stream(_stream_answer(d_sys, d_usr))
-                            render_sources(dense_top)
+                            render_sources(dense_sources)
 
-                        top_docs = hybrid_top
-                        parent_sections = hybrid_parents
-                        context_chunks = [p["text"] for p in parent_sections] if parent_sections else [doc.page_content for doc in top_docs]
-                        answer_text = h_text
-                        used_prompt_version = h_ver
-
-                        st.caption(f"Prompt version used: {used_prompt_version}")
+                        st.caption(f"Prompt version used: {h_ver}")
                         st.session_state["prompt_runs"].append({
                             "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
                             "query": query, "subquery": subquery,
-                            "prompt_version": used_prompt_version, "model": GROQ_MODEL,
-                            "sources_used": len(top_docs), "cache_hit": False,
+                            "prompt_version": h_ver, "model": GROQ_MODEL,
+                            "sources_used": len(sources), "cache_hit": False,
                             "mode": "ab_test",
                         })
-                        render_rating(idx, subquery, trace_id)
-                        full_answer_parts.append(answer_text)
-                        full_sources_text_parts.append(
-                            "\n".join(f"[{i+1}] {doc.page_content[:200]}…" for i, doc in enumerate(top_docs))
-                        )
+                        render_rating(idx, subquery, h_text, _qdrant_client, trace_id)
 
                         subquery_data.append({
                             "idx": idx,
                             "subquery": subquery,
                             "ab_testing": True,
                             "hybrid_text": h_text,
-                            "hybrid_top": hybrid_top,
                             "dense_text": d_text,
-                            "dense_top": dense_top,
-                            "top_docs": top_docs,
+                            "dense_sources": dense_sources,
+                            "sources": sources,
                             "answer_text": h_text,
                             "used_prompt_version": h_ver,
                             "guardrail": None,
@@ -283,14 +287,7 @@ if st.button("Ask", type="primary") and query.strip():
                         continue
 
                     # ── Normal single-path retrieval ──────────────────────────────
-                    top_docs, parent_sections = _retrieve(subquery, hybrid=USE_HYBRID_SEARCH)
-                    context_chunks = [p["text"] for p in parent_sections] if parent_sections else [doc.page_content for doc in top_docs]
-                    # The embedder reads only the first 350 tokens of a parent; leaves fit whole
-                    guard_chunks = [doc.page_content for doc in top_docs] + context_chunks
-
-                    system_msg, user_msg, used_prompt_version = build_prompt(
-                        subquery, parent_sections, top_docs, active_prompt_version,
-                    )
+                    system_msg, user_msg, used_prompt_version = build_prompt(subquery, sources, active_prompt_version)
 
                     t_gen = Timer()
                     # Placeholder so a guardrail retry can replace the first answer
@@ -309,18 +306,18 @@ if st.button("Ask", type="primary") and query.strip():
                     )
 
                     t_guard = Timer()
-                    guardrail = check_hallucination(answer_text, guard_chunks, groq_client, GROQ_MODEL, embed_batch_fn=vectorstore.embeddings.embed_documents)
+                    guardrail = check_hallucination(answer_text, format_context(sources), groq_client, GUARDRAIL_MODEL)
                     tracer.log_generation(
                         trace,
                         name=f"guardrail-{idx}",
                         prompt=user_msg[:500],
                         completion=guardrail.raw_output,
-                        model=GROQ_MODEL,
+                        model=GUARDRAIL_MODEL,
                         latency_ms=t_guard.elapsed_ms(),
                         metadata={"label": guardrail.label},
                     )
 
-                    if not guardrail.is_grounded:
+                    if guardrail.label == "HALLUCINATED":
                         st.warning("⚠️ Guardrail triggered — regenerating with stricter prompt…")
                         stricter_system = (
                             system_msg
@@ -333,19 +330,19 @@ if st.button("Ask", type="primary") and query.strip():
                         with answer_slot.container():
                             answer_text = st.write_stream(_stream_answer(stricter_system, user_msg))
 
-                        guardrail = check_hallucination(answer_text, guard_chunks, groq_client, GROQ_MODEL, embed_batch_fn=vectorstore.embeddings.embed_documents)
+                        guardrail = check_hallucination(answer_text, format_context(sources), groq_client, GUARDRAIL_MODEL)
                         tracer.log_generation(
                             trace,
                             name=f"guardrail-retry-{idx}",
                             prompt=user_msg[:500],
                             completion=guardrail.raw_output,
-                            model=GROQ_MODEL,
+                            model=GUARDRAIL_MODEL,
                             latency_ms=t_regen.elapsed_ms(),
                             metadata={"label": guardrail.label, "retry": True},
                         )
 
                     all_grounded = all_grounded and guardrail.is_grounded
-                    render_guardrail_badge(guardrail.is_grounded, guardrail.explanation)
+                    render_guardrail_badge(guardrail.label, guardrail.explanation)
                     st.caption(f"Prompt version used: {used_prompt_version}")
 
                     st.session_state["prompt_runs"].append(
@@ -355,41 +352,40 @@ if st.button("Ask", type="primary") and query.strip():
                             "subquery": subquery,
                             "prompt_version": used_prompt_version,
                             "model": GROQ_MODEL,
-                            "sources_used": len(top_docs),
+                            "sources_used": len(sources),
                             "cache_hit": False,
                             "guardrail": guardrail.label,
                         }
                     )
 
-                    ragas_key = f"ragas_{idx}_{hash(subquery)}"
-                    run_eval_async(
-                        query=subquery,
-                        answer=answer_text,
-                        contexts=context_chunks,
-                        results=st.session_state["ragas_results"],
-                        key=ragas_key,
-                        embeddings=vectorstore.embeddings,
-                        tracer=tracer,
-                        trace_id=trace_id,
-                    )
-
-                    render_rating(idx, subquery, trace_id)
-                    render_sources(top_docs)
-                    render_ragas_scores(st.session_state["ragas_results"].get(ragas_key))
-
-                    full_answer_parts.append(answer_text)
-                    full_sources_text_parts.append(
-                        "\n".join(
-                            f"[{i+1}] {doc.page_content[:200]}…"
-                            for i, doc in enumerate(top_docs)
+                    ragas_key = None
+                    if random.random() < RAGAS_SAMPLE_RATE:
+                        ragas_key = f"ragas_{idx}_{hash(subquery)}"
+                        run_eval_async(
+                            query=subquery,
+                            answer=answer_text,
+                            contexts=[s["text"] for s in sources],
+                            results=st.session_state["ragas_results"],
+                            key=ragas_key,
+                            embeddings=vectorstore.embeddings,
+                            tracer=tracer,
+                            trace_id=trace_id,
                         )
-                    )
+
+                    render_rating(idx, subquery, answer_text, _qdrant_client, trace_id)
+                    render_sources(sources)
+                    if ragas_key:
+                        render_ragas_scores(st.session_state["ragas_results"].get(ragas_key))
+
+                    # Each sub-answer numbers its own sources from [1], so keep them labelled
+                    full_answer_parts.append(f"### {subquery}\n\n{answer_text}")
+                    full_sources_text_parts.append(f"### {subquery}\n\n{format_sources(sources)}")
 
                     subquery_data.append({
                         "idx": idx,
                         "subquery": subquery,
                         "ab_testing": False,
-                        "top_docs": top_docs,
+                        "sources": sources,
                         "answer_text": answer_text,
                         "used_prompt_version": used_prompt_version,
                         "guardrail": guardrail,
@@ -399,8 +395,8 @@ if st.button("Ask", type="primary") and query.strip():
 
                 combined_answer = "\n\n---\n\n".join(full_answer_parts)
                 combined_sources = "\n\n".join(full_sources_text_parts)
-                # Don't cache A/B comparisons or answers that failed the guardrail
-                if not ab_testing and all_grounded:
+                # Don't cache A/B comparisons, unanswered parts or answers that failed the guardrail
+                if not ab_testing and all_grounded and len(full_answer_parts) == len(subqueries):
                     store_in_cache(
                         query=query,
                         variant=cache_variant,

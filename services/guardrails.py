@@ -77,7 +77,7 @@ def check_hallucination(answer: str, context: str, groq_client, model: str) -> G
                 {"role": "user", "content": user_msg},
             ],
             temperature=0,
-            max_tokens=1024,  # headroom: reasoning models spend tokens before answering
+            max_tokens=3072,  # headroom: reasoning models spend tokens before answering
         )
         raw = (response.choices[0].message.content or "").strip()
     except Exception as exc:

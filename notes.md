@@ -204,3 +204,33 @@ While the core pipeline (Docling, Hybrid Search, Qdrant Cloud, Groq streaming, C
 ### RAGAS Scores
 - **Problem:** The eval thread wrote to `st.session_state`, which without a script context goes to Streamlit's global mock state — scores never reached the user. `answer_relevancy` requests `n=3`, which Groq rejects; RAGAS retried until timeout and returned `nan` (visible in the benchmark tables above).
 - **Decision:** Write into the plain `session_state["ragas_results"]` dict; wrap `ChatGroq` with `LangchainLLMWrapper(bypass_n=True)`; reuse the app's loaded embeddings.
+
+## Phase 7: Trust and Data Fixes (v3.0)
+
+### PDF Origin and Real Heading Levels
+- **Problem:** Every page box in the PDF starts at (21, 21). Docling's PyPdfium backend ignores the origin, so text was read about 1.5 lines away from the detected layout. About 940 of 1,072 section headings were body sentences, and real headings ended up at the end of the previous section.
+- **Decision:** Move each page's origin to (0, 0) before parsing (`zero_page_origin`). Then set each heading's level from its font and colour (`HEADING_LEVELS`), because Docling puts them all on one level and "BOUNDARIES" alone does not say of what.
+- **Tradeoff:** `HEADING_LEVELS` is specific to this book, like `CHAPTER_MAP`.
+
+### Only Chapter Pages Are Ingested
+- **Problem:** Front matter, MCQs and the index reached the top 6 for ordinary questions.
+- **Decision:** Parse only the pages in `CHAPTER_MAP`, one chapter at a time so headings don't carry over.
+
+### LLM Micro-Headers Not Used for v3
+- **Evidence:** On 68 of the book's own MCQs, with MCQ and index pages excluded from both, the right chapter came first 79% of the time for v2 (LLM headers) and 82% for v3 (free `Chapter > Section` labels). With 68 questions that is a tie.
+- **Decision:** Built v3 without them. They cost thousands of LLM calls per ingest.
+
+### LLM Guardrail Replaces Cosine Similarity
+- **Problem:** Against inguinal canal sections, a correct answer scored 0.97, a false one 0.95 and a sentence about the stock market 0.85. The pass mark was 0.45, so nothing was ever flagged. This reverses the Phase 5 decision.
+- **Decision:** Always ask an LLM, with the full labelled sources. It uses its own model because Groq limits are per model. A check that fails or gives no verdict is UNVERIFIED: shown with a warning, not cached, not rewritten.
+- **Tradeoff:** One more Groq request per sub-question.
+
+### Relevance Cutoff
+- **Decision:** `MIN_RERANK_SCORE = 0`. 36 student-style questions all scored 2.1 or more; 23 of 24 questions from outside the book scored below 0.
+- **Tradeoff:** MCQ-style wording ("Select the incorrect statement about the liver") can score below 0 and be declined.
+
+### BM25 Top-K 75 → 30
+- **Evidence:** Same results on the 68 MCQs, with about 45% fewer passages to rerank. Reranking is most of the retrieval time.
+
+### RAGAS on a Sample
+- **Decision:** `RAGAS_SAMPLE_RATE = 0.1`. Each evaluation uses several requests from a 100-a-day quota.

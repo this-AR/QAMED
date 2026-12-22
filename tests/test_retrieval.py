@@ -78,3 +78,34 @@ def test_build_bm25_index_pages_through_scroll():
 
     _, corpus = build_bm25_index(FakeClient(), "c")
     assert [d.page_content for d in corpus] == ["chunk 1", "chunk 2", "chunk 3"]
+
+
+def test_retrieve_returns_nothing_when_best_score_is_too_low(tmp_path):
+    vs, bm25, corpus, store = _setup(tmp_path)
+
+    class LowReranker:
+        def predict(self, pairs):
+            return [-9.0] * len(pairs)
+
+    assert retrieve("football world cup", vs, LowReranker(), store, bm25, corpus, hybrid=True) == ([], [])
+
+
+def test_citation_numbers_match_displayed_sources(tmp_path):
+    """Two chunks of one section are one source, numbered the same in the prompt and the UI."""
+    from services.llm import build_prompt
+    from services.retrieval import expand_to_parents
+    from ui.components import format_sources
+
+    store = DocumentStore(str(tmp_path / "c.db"))
+    for pid, section, pages in (("a", "Contents", [64, 65]), ("b", "Femoral Sheath", [62])):
+        store.store_parent(pid, {"text": f"text {pid}", "book_name": "B", "chapter": "Groin",
+                                 "section": section, "pages": pages, "token_count": 5})
+    leaf = lambda pid, page: Document(page_content="leaf", metadata={
+        "parent_id": pid, "pdf_page": page, "book_page": page - 15, "chapter": "Groin", "section": "Lost"})
+    sources = expand_to_parents([leaf("a", 64), leaf("a", 65), leaf("b", 62), leaf("gone", 70)], store)
+
+    _, prompt, _ = build_prompt("q", sources, "v3")
+    shown = format_sources(sources)
+    assert "[1] (Groin > Contents) text a" in prompt and "**[1] Groin › Contents** (pp. 49–50)" in shown
+    assert "[2] (Groin > Femoral Sheath) text b" in prompt and "**[2] Groin › Femoral Sheath** (p. 47)" in shown
+    assert "[3] (Groin > Lost) leaf" in prompt and "**[3] Groin › Lost** (p. 55)" in shown  # parent missing from store

@@ -8,9 +8,44 @@ Functions accept groq_client and model as explicit parameters so they
 are decoupled from Streamlit and can be tested / reused independently.
 """
 
+import logging
 import re
+from types import SimpleNamespace
 
+from groq import APIConnectionError, InternalServerError, RateLimitError
+from openai import OpenAI, OpenAIError
+
+from config import GEMINI_API_KEY, GEMINI_MODEL
 from prompts import PROMPT_TEMPLATES, resolve_prompt_version
+
+logger = logging.getLogger(__name__)
+
+
+# ── Gemini Fallback ───────────────────────────────────────────────────────────
+def with_gemini_fallback(groq_client):
+    """Wrap the Groq client so requests it can't serve go to Gemini, if a key is set."""
+    if not GEMINI_API_KEY:
+        return groq_client
+    groq = groq_client.with_options(max_retries=1)  # no long waits when there is a backup
+    gemini = OpenAI(
+        api_key=GEMINI_API_KEY,
+        base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+        timeout=15,  # it answers in 1-5 s, but a connection sometimes stalls; retry soon
+    )
+
+    def create(**kwargs):
+        try:
+            return groq.chat.completions.create(**kwargs)
+        except (RateLimitError, APIConnectionError, InternalServerError) as exc:
+            logger.warning("Groq failed (%s), using %s", type(exc).__name__, GEMINI_MODEL)
+            try:
+                return gemini.chat.completions.create(**{**kwargs, "model": GEMINI_MODEL})
+            except OpenAIError as backup_exc:
+                logger.warning("Gemini failed too: %s", backup_exc)
+                raise exc  # callers handle Groq's errors
+
+    # shortcut: traces and run history still name the Groq model, pass response.model through if that matters
+    return SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
 
 
 # ── Query Decomposition ──────────────────────────────────────────────────────

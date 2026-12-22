@@ -13,7 +13,7 @@ load_dotenv()
 # ── Qdrant ────────────────────────────────────────────────────────────────────
 QDRANT_URL = os.getenv("QDRANT_URL")
 QDRANT_API_KEY = os.getenv("QDRANT_API_KEY")
-COLLECTION_NAME = os.getenv("QDRANT_COLLECTION", "medical_documents_v2")
+COLLECTION_NAME = os.getenv("QDRANT_COLLECTION", "medical_documents_v3")
 
 # ── Groq LLM ─────────────────────────────────────────────────────────────────
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
@@ -56,9 +56,10 @@ CHUNK_OVERLAP_TOKENS = int(os.getenv("CHUNK_OVERLAP_TOKENS", "30"))
 MAX_PARENT_CONTEXT_TOKENS = int(os.getenv("MAX_PARENT_CONTEXT_TOKENS", "2048"))
 DOC_STORE_PATH = os.getenv("DOC_STORE_PATH", "data/doc_store.db")
 RRF_K = int(os.getenv("RRF_K", "60"))
-BM25_TOP_K = int(os.getenv("BM25_TOP_K", "75"))
+BM25_TOP_K = int(os.getenv("BM25_TOP_K", "30"))
 DENSE_TOP_K = int(os.getenv("DENSE_TOP_K", "30"))
-# Best reranker score below this → "not covered in this textbook" instead of an answer
+# Best reranker score below this → "not covered in this textbook" instead of an answer.
+# Tuned on 36 student questions (all scored 2.1+) and 24 outside ones (23 scored below 0).
 MIN_RERANK_SCORE = float(os.getenv("MIN_RERANK_SCORE", "0"))
 
 # ── Contextual Micro-Headers & A/B Testing (v2.5) ────────────────────────────

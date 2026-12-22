@@ -10,7 +10,9 @@ Usage:
 """
 
 import argparse
+import ctypes
 import os
+import re
 import tempfile
 import uuid
 import hashlib
@@ -28,11 +30,12 @@ import pypdfium2 as pdfium
 import pypdfium2.raw as pdfium_c
 import pysbd
 from langchain_text_splitters import RecursiveCharacterTextSplitter
-from langchain_docling.loader import DoclingLoader, ExportType
+from docling.chunking import HybridChunker
 from docling.document_converter import DocumentConverter, PdfFormatOption
 from docling.datamodel.pipeline_options import PdfPipelineOptions
 from docling.datamodel.base_models import InputFormat
 from docling.backend.pypdfium2_backend import PyPdfiumDocumentBackend
+from docling_core.types.doc import SectionHeaderItem
 from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_qdrant import QdrantVectorStore
 from qdrant_client import QdrantClient
@@ -99,6 +102,24 @@ CHAPTER_MAP = {
     (473, 481): "Venous and Lymphatic Drainage of the Lower Limb",
     (482, 493): "Innervation of the Lower Limb",
 }
+
+
+# Heading levels by (font, RGB colour). Docling puts every heading on one level, so
+# "BOUNDARIES" would not say of what. Styles not listed here (clinical boxes, N.B.)
+# go under the nearest heading.
+_WHITE, _NAVY, _BLUE = (255, 255, 255), (40, 42, 115), (0, 137, 207)
+HEADING_LEVELS = {
+    ("LucidaBright-Demi", _NAVY): 1,           # chapter title
+    ("MyriadPro-BoldCond", _WHITE): 1,         # chapter title
+    ("MyriadPro-BoldIt", _WHITE): 1,           # Golden Facts to Remember
+    ("CenturyGothic-Bold", (0, 110, 58)): 1,   # Clinical Case Study
+    ("HelveticaNeueLTStd-BdCn", _WHITE): 1,    # LIVER
+    ("HelveticaNeueLTStd-BdCn", _NAVY): 2,     # INGUINAL CANAL
+    ("HelveticaNeueLTStd-BdCn", _BLUE): 3,     # BOUNDARIES (level 4 if not in capitals)
+    ("Minion-Bold", _BLUE): 5,                 # Deep Inguinal Ring
+    ("Minion-BoldItalic", _BLUE): 6,           # Pedicles
+}
+LOWEST_HEADING_LEVEL = 7
 
 
 def get_chapter_by_page(pdf_page):
@@ -345,20 +366,21 @@ def extract_book_page(doc) -> int:
         return sorted(list(pages))[0]
     return doc.metadata.get("page", 1)
 
-def doc_heading(doc) -> str | None:
-    """Docling consumes heading items and attaches the heading path to each chunk."""
+def doc_heading(doc, chapter: str) -> str | None:
+    """Heading path without the chapter title, e.g. "INGUINAL CANAL > BOUNDARIES"."""
     headings = doc.metadata.get("dl_meta", {}).get("headings")
-    return headings[-1].strip() if headings else None
+    if not headings:
+        return None
+    # Titles come out as "17 Male Genital Organs" or "Inguinal Reg ion/Groin"
+    letters = lambda text: re.sub(r"[^A-Za-z]", "", text)
+    if letters(headings[0]) in letters(chapter):
+        headings = headings[1:]
+    return " > ".join(h.strip() for h in headings) or "Introduction"
 
 
 def hierarchical_chunk(docs, book_name: str, doc_store: DocumentStore) -> list:
     section = "Unknown Section"
-    topic = prev_heading = prev_chapter = parent_id = None
-
-    # Headings used in many places ("Boundaries", "CONTENTS") mean nothing on their
-    # own, so they are stored as "<last specific heading>: Boundaries"
-    runs = [h for h, prev in zip(map(doc_heading, docs), [None, *map(doc_heading, docs)]) if h and h != prev]
-    generic = {h for h, n in Counter(h.lower() for h in runs).items() if n >= 3}
+    prev_chapter = parent_id = None
     section_counts = Counter()
 
     # Group elements into sections
@@ -372,15 +394,9 @@ def hierarchical_chunk(docs, book_name: str, doc_store: DocumentStore) -> list:
         pdf_page = extract_book_page(doc)
         chapter = get_chapter_by_page(pdf_page)
 
-        heading = doc_heading(doc) or prev_heading
-        if parent_id is None or heading != prev_heading or chapter != prev_chapter:
-            if chapter != prev_chapter:
-                topic = None
-            if heading and heading.lower() in generic:
-                section = f"{topic}: {heading}" if topic else heading
-            elif heading:
-                section = topic = heading
-            prev_heading, prev_chapter = heading, chapter
+        heading = doc_heading(doc, chapter) or section
+        if parent_id is None or heading != section or chapter != prev_chapter:
+            section, prev_chapter = heading, chapter
 
             # The same heading can come back later in a chapter; keep those sections apart
             section_counts[chapter, section] += 1
@@ -435,7 +451,7 @@ def hierarchical_chunk(docs, book_name: str, doc_store: DocumentStore) -> list:
             
             if content_type == "table":
                 # Tables are indexed as ONE chunk, never split
-                chunk_id = make_chunk_id(book_name, sec_data['section'], chunk_index, content)
+                chunk_id = make_chunk_id(book_name, parent_id, chunk_index, content)
                 chunk_metadata = {
                     "chunk_id": chunk_id,
                     "parent_id": parent_id,
@@ -463,7 +479,7 @@ def hierarchical_chunk(docs, book_name: str, doc_store: DocumentStore) -> list:
                 
                 for pc in para_chunks:
                     pc_text = pc.text
-                    chunk_id = make_chunk_id(book_name, sec_data['section'], chunk_index, pc_text)
+                    chunk_id = make_chunk_id(book_name, parent_id, chunk_index, pc_text)
                     chunk_metadata = {
                         "chunk_id": chunk_id,
                         "parent_id": parent_id,
@@ -479,6 +495,10 @@ def hierarchical_chunk(docs, book_name: str, doc_store: DocumentStore) -> list:
                     }
                     chunked_docs.append(Document(page_content=pc_text, metadata=chunk_metadata))
                     chunk_index += 1
+
+    # Label every chunk so search knows which structure "Boundaries" or "It" refers to
+    for doc in chunked_docs:
+        doc.page_content = f"{doc.metadata['chapter']} > {doc.metadata['section']}\n{doc.page_content}"
 
     # ── Contextual Enrichment (v2.5 — Multi-Provider) ─────────────────────
     rotator = get_rotator()
@@ -611,8 +631,23 @@ def zero_page_origin(src: str, dest: str) -> None:
     pdf.close()
 
 
-def load_pdf(pdf_path: str, page_range: tuple[int, int]) -> list:
-    """Parse the pages with Docling and return its layout-aware chunks."""
+def heading_level(textpage, bbox, text: str) -> int:
+    """Level of a heading, from the font and colour of its first character."""
+    # Aim at the first line; it may be centred, so allow the full width
+    index = textpage.get_index(bbox.l + 2, bbox.t - 6, bbox.r - bbox.l, 5)
+    if index is None:
+        return LOWEST_HEADING_LEVEL
+    name = ctypes.create_string_buffer(200)
+    pdfium_c.FPDFText_GetFontInfo(textpage, index, name, 200, ctypes.c_int())
+    rgba = [ctypes.c_uint() for _ in range(4)]
+    pdfium_c.FPDFText_GetFillColor(textpage, index, *rgba)
+    style = (name.value.decode(errors="ignore").split("+")[-1], tuple(c.value for c in rgba[:3]))
+    level = HEADING_LEVELS.get(style, LOWEST_HEADING_LEVEL)
+    return 4 if level == 3 and not text.split("(")[0].isupper() else level
+
+
+def load_pdf(pdf_path: str, chapters: list[tuple[int, int]]) -> list:
+    """Parse the chapters (page ranges) with Docling and return its layout-aware chunks."""
     # Accelerated processing for large medical PDFs
     pipeline_options = PdfPipelineOptions()
     pipeline_options.accelerator_options.num_threads = 1
@@ -626,16 +661,29 @@ def load_pdf(pdf_path: str, page_range: tuple[int, int]) -> list:
             )
         }
     )
+    chunker = HybridChunker()
+    docs = []
 
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         fixed_pdf = os.path.join(tmp, os.path.basename(pdf_path))
         zero_page_origin(pdf_path, fixed_pdf)
-        return DoclingLoader(
-            file_path=fixed_pdf,
-            export_type=ExportType.DOC_CHUNKS,
-            converter=converter,
-            convert_kwargs={"page_range": page_range},
-        ).load()
+        pdf = pdfium.PdfDocument(fixed_pdf)
+
+        # One chapter at a time, so headings never carry over into the next chapter
+        for page_range in chapters:
+            print(f"  pages {page_range[0]}-{page_range[1]}", flush=True)
+            dl_doc = converter.convert(fixed_pdf, page_range=page_range).document
+            for item in dl_doc.texts:
+                if isinstance(item, SectionHeaderItem) and item.prov:
+                    page = pdf[item.prov[0].page_no - 1]
+                    bbox = item.prov[0].bbox.to_bottom_left_origin(page.get_height())
+                    item.level = heading_level(page.get_textpage(), bbox, item.text)
+            docs += [
+                Document(page_content=chunk.text, metadata={"dl_meta": chunk.meta.export_json_dict()})
+                for chunk in chunker.chunk(dl_doc)
+            ]
+        pdf.close()
+    return docs
 
 
 def parse_args():
@@ -668,9 +716,8 @@ def main():
     embedding_model = HuggingFaceEmbeddings(model_name=EMBEDDING_MODEL_NAME)
 
     # Pages outside the chapters (front matter, MCQs, index) are noise in search results
-    page_range = (min(a for a, _ in CHAPTER_MAP), max(b for _, b in CHAPTER_MAP))
-    print(f"Loading and extracting PDF pages {page_range[0]}-{page_range[1]} (from CHAPTER_MAP) with Docling...")
-    docs = load_pdf(args.pdf, page_range)
+    print(f"Extracting {len(CHAPTER_MAP)} chapters (from CHAPTER_MAP) with Docling...")
+    docs = load_pdf(args.pdf, list(CHAPTER_MAP))
 
     # Delete only after the slow, crash-prone parse, so a failure leaves the live book intact
     if args.force:

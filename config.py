@@ -21,6 +21,9 @@ GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 # Checks every answer against its sources. Groq rate limits are per model, so a
 # separate model keeps the check from using up the answer model's daily quota.
 GUARDRAIL_MODEL = os.getenv("GUARDRAIL_MODEL", "openai/gpt-oss-20b")
+# Optional backup: requests Groq turns away (daily limit, outage) go to Gemini instead
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite")
 
 # ── Embeddings ────────────────────────────────────────────────────────────────
 # Shared between app (query encoding) and ingest (document encoding).
@@ -55,6 +58,9 @@ PARAGRAPH_CHUNK_TOKENS = int(os.getenv("PARAGRAPH_CHUNK_TOKENS", "200"))
 CHUNK_OVERLAP_TOKENS = int(os.getenv("CHUNK_OVERLAP_TOKENS", "30"))
 MAX_PARENT_CONTEXT_TOKENS = int(os.getenv("MAX_PARENT_CONTEXT_TOKENS", "2048"))
 DOC_STORE_PATH = os.getenv("DOC_STORE_PATH", "data/doc_store.db")
+# Private Hugging Face dataset holding the textbook sections as <COLLECTION_NAME>.db.
+# Needs HF_TOKEN. If unset, the local file at DOC_STORE_PATH is used.
+DOC_STORE_REPO = os.getenv("DOC_STORE_REPO")
 RRF_K = int(os.getenv("RRF_K", "60"))
 BM25_TOP_K = int(os.getenv("BM25_TOP_K", "30"))
 DENSE_TOP_K = int(os.getenv("DENSE_TOP_K", "30"))

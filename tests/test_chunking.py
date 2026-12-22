@@ -195,8 +195,11 @@ def test_reingest_deletes_only_this_books_chunks(tmp_path):
     assert [p.payload["page_content"] for p in client.scroll("c")[0]] == ["B.pdf"]
 
 
-def test_zero_page_origin_moves_text_with_the_page(tmp_path):
-    """Text must sit at the same place relative to the page corner after the shift."""
+@pytest.mark.parametrize("rotation, size, corner", [
+    (0, (200, 300), (50, 100)), (90, (300, 200), (100, 150)), (270, (300, 200), (200, 50)),
+])
+def test_zero_page_origin_moves_text_with_the_page(tmp_path, rotation, size, corner):
+    """Text must sit where a reader sees it, measured from the page corner."""
     import pypdfium2 as pdfium
     import pypdfium2.raw as c
     from data.ingest import zero_page_origin
@@ -210,11 +213,67 @@ def test_zero_page_origin_moves_text_with_the_page(tmp_path):
     c.FPDFPageObj_Transform(text, 1, 0, 0, 1, 71, 121)
     c.FPDFPage_InsertObject(page, text)
     page.set_mediabox(21, 21, 221, 321)
+    page.set_rotation(rotation)
     page.gen_content()
     pdf.save(src)
 
     zero_page_origin(src, dest)
     out = pdfium.PdfDocument(dest)[0]
-    assert out.get_mediabox() == (0, 0, 200, 300)
-    left, bottom, *_ = out.get_textpage().get_charbox(0, loose=True)
-    assert abs(left - 50) < 2 and abs(bottom - 100) < 5
+    assert out.get_mediabox() == (0, 0, *size) and out.get_rotation() == 0
+    # The first letter starts at the corner; when sideways, one side of its box is there
+    left, bottom, right, top = out.get_textpage().get_charbox(0, loose=True)
+    assert left - 5 <= corner[0] <= right + 5 and bottom - 5 <= corner[1] <= top + 5
+
+
+def test_list_items_stay_below_the_block_that_interrupts_them():
+    """The floor's parts must follow "Floor:", not extend the posterior wall's list."""
+    from docling_core.types.doc import DocItemLabel, DoclingDocument, GroupLabel
+    from data.ingest import split_interrupted_lists
+
+    doc = DoclingDocument(name="canal")
+    doc.add_text(DocItemLabel.TEXT, "Posterior wall:")
+    walls = doc.add_list_group()
+    doc.add_list_item("Conjoint tendon", parent=walls)
+    block = doc.add_group(label=GroupLabel.KEY_VALUE_AREA)
+    doc.add_text(DocItemLabel.TEXT, "Floor:", parent=block)
+    doc.add_list_item("Lacunar ligament", parent=walls)  # what Docling does
+    block = doc.add_group(label=GroupLabel.KEY_VALUE_AREA)
+    doc.add_text(DocItemLabel.TEXT, "Roof:", parent=block)
+    doc.add_list_item("Arched fibres", parent=walls)
+
+    order = lambda: [item.text for item, _ in doc.iterate_items()]
+    expected = ["Posterior wall:", "Conjoint tendon", "Floor:", "Lacunar ligament", "Roof:", "Arched fibres"]
+    split_interrupted_lists(doc)
+    assert order() == expected
+    split_interrupted_lists(doc)  # nothing left to move
+    assert order() == expected
+
+
+def test_table_cells_are_read_in_full_or_replaced_by_the_printed_text():
+    import pypdfium2 as pdfium
+    import pypdfium2.raw as c
+    from docling_core.types.doc import BoundingBox, CoordOrigin, DoclingDocument, ProvenanceItem, TableCell, TableData
+    from data.ingest import reread_table
+
+    page = pdfium.PdfDocument.new().new_page(200, 300)
+    text = c.FPDFPageObj_NewTextObj(page.pdf, b"Helvetica", 12)
+    line = "canal of the groin"
+    c.FPDFText_SetText(text, (c.FPDF_WCHAR * (len(line) + 1))(*map(ord, line), 0))
+    c.FPDFPageObj_Transform(text, 1, 0, 0, 1, 50, 100)
+    c.FPDFPage_InsertObject(page, text)
+    page.gen_content()
+    end = page.get_textpage().get_charbox(len(line) - 1)[2]
+
+    def reread(right):
+        box = lambda r: BoundingBox(l=50, t=112, r=r, b=96, coord_origin=CoordOrigin.BOTTOMLEFT)
+        cell = TableCell(text="", bbox=box(right), start_row_offset_idx=0, end_row_offset_idx=1,
+                         start_col_offset_idx=0, end_col_offset_idx=1)
+        doc = DoclingDocument(name="t")
+        table = doc.add_table(data=TableData(num_rows=1, num_cols=1, table_cells=[cell]),
+                              prov=ProvenanceItem(page_no=1, bbox=box(end + 5), charspan=(0, 0)))
+        return reread_table(doc, table, page.get_textpage(), 300), table.data.table_cells, [t.text for t in doc.texts]
+
+    differing, cells, texts = reread(right=end - 3)  # clips the last letter
+    assert (differing, cells[0].text, texts) == (0, line, [])
+    differing, cells, texts = reread(right=60)  # misses most words
+    assert (differing > 3, cells, texts) == (True, [], [line])

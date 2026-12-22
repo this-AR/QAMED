@@ -244,3 +244,19 @@ While the core pipeline (Docling, Hybrid Search, Qdrant Cloud, Groq streaming, C
 - **Problem:** Groq's 100 requests a day run out after 25 to 50 new questions.
 - **Decision:** Requests Groq rejects (limit, outage) go to `gemini-3.1-flash-lite`. In a live test it judged 7 of 7 guardrail answers correctly and streamed 8 of 8 answers in 2 to 15 s. The benchmark does not use it, so results never mix models.
 - **Tradeoff:** A smaller model writes those answers, and traces still name the Groq model.
+
+## Phase 8: v4 Text Repairs (December 2026)
+
+### Lists Interrupted by a Label Block
+- **Problem:** The app put the inguinal and lacunar ligaments in the inguinal canal's posterior wall instead of its floor, badged as grounded. Docling keeps adding to a list after a "Roof: ... Floor: ..." block interrupts it, so the floor's items were stored above "Floor:". The guardrail compares answers with that same text, so it cannot catch this.
+- **Decision:** `split_interrupted_lists` moves those items back below the block. It affected two places in the book.
+
+### Tables
+- **Problem:** PyPdfium returns whole lines, and Docling's cell matching put "Present Absent" in one column. 17 of 108 tables had a blank label.
+- **Decision:** Turn cell matching off, re-read each cell with a 4 pt margin (the boxes clip words), and turn the two sideways pages upright before parsing.
+- **Check:** `reread_table` compares each table's words with the page. More than 3 differences means the grid is wrong, so the printed text is stored instead (8 pages). Without this, the grid gave the greater trochanter's ossification as 9 months instead of 3 years.
+- **Tradeoff:** The check compares words, not layout. A table with every word present but in the wrong column would pass.
+
+### Result
+- **Evidence:** On 30 student questions the right chapter came first 30 times for both v3 and v4. "Differentiate" questions on the sacrum and the intestines now find their comparison table first.
+- **Known gap:** A table at the foot of a page is stored under the section before it, so Table 21.4 (femur ossification) sits under "Clinical correlation" and was not found for a direct question.

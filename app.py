@@ -23,7 +23,9 @@ from config import (
 )
 from prompts import PROMPT_TEMPLATES, resolve_prompt_version
 
-from services.llm import extract_subquestions, build_prompt, format_context, stream_groq_answer
+from services.llm import (
+    build_prompt, extract_subquestions, format_context, stream_groq_answer, with_gemini_fallback,
+)
 from services.retrieval import load_models_and_clients, retrieve
 from services.cache import check_cache, store_in_cache, CacheResult
 from services.guardrails import check_hallucination
@@ -61,7 +63,8 @@ if "active_response" not in st.session_state:
 # ── Cached wrapper for model loading (keeps heavy models alive across Streamlit reruns) ──
 @st.cache_resource(show_spinner=False)
 def _cached_load_models():
-    return load_models_and_clients()
+    groq_client, *rest = load_models_and_clients()
+    return with_gemini_fallback(groq_client), *rest
 
 
 # ── Load Models on Startup ────────────────────────────────────────────────────

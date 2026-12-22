@@ -157,7 +157,8 @@ def test_hierarchical_chunk_groups_by_docling_headings(tmp_path, monkeypatch):
     chunks = ingest.hierarchical_chunk(docs, "book.pdf", store)
 
     assert store.stats()["total_parents"] == 3
-    by_text = {c.page_content: c.metadata for c in chunks}
+    assert chunks[0].page_content == "Anterior Abdominal Wall > Introduction\nThe anterior wall has nine layers."
+    by_text = {c.page_content.split("\n", 1)[1]: c.metadata for c in chunks}
     assert by_text["Hernia occurs through the canal."]["chapter"] == "Inguinal Region/Groin"
     assert by_text["It passes through the wall."]["chapter"] == "Anterior Abdominal Wall"
     assert by_text["It passes through the wall."]["parent_id"] != by_text["Hernia occurs through the canal."]["parent_id"]
@@ -169,17 +170,15 @@ def test_repeated_headings_stay_separate_and_name_their_topic(tmp_path, monkeypa
     import data.ingest as ingest
     monkeypatch.setattr(ingest, "get_rotator", lambda: None)
     store = DocumentStore(str(tmp_path / "rep.db"))
-    docs = [
-        _docling_doc(f"{head}\n{text}", 64, [head]) for head, text in [
-            ("FEMORAL CANAL", "It is a fascial tube."), ("Boundaries", "Lacunar ligament."),
-            ("INGUINAL CANAL", "It is a passage."), ("Boundaries", "Conjoint tendon."),
-            ("SPERMATIC CORD", "It is a cord."), ("BOUNDARIES", "None."),
-        ]
-    ]
+    box = ["INGUINAL CANAL", "Clinical correlation"]
+    docs = [_docling_doc(text, 64, path) for text, path in [
+        ("Lacunar ligament.", ["FEMORAL CANAL", "Boundaries"]),
+        ("Conjoint tendon.", ["INGUINAL CANAL", "Boundaries"]),
+        ("Hernia.", box), ("Cord.", ["INGUINAL CANAL", "Contents"]), ("Hernia.", box),
+    ]]
     chunks = ingest.hierarchical_chunk(docs, "book.pdf", store)
-    sections = [c.metadata["section"] for c in chunks]
-    assert sections[1] == "FEMORAL CANAL: Boundaries" and sections[3] == "INGUINAL CANAL: Boundaries"
-    assert len({c.metadata["parent_id"] for c in chunks}) == 6
+    assert [c.metadata["section"] for c in chunks[:2]] == ["FEMORAL CANAL > Boundaries", "INGUINAL CANAL > Boundaries"]
+    assert len({c.metadata["parent_id"] for c in chunks}) == len({c.metadata["chunk_id"] for c in chunks}) == 5
 
 
 def test_reingest_deletes_only_this_books_chunks(tmp_path):

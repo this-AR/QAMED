@@ -8,25 +8,28 @@ Each function handles a self-contained UI block.
 import streamlit as st
 
 
-def render_sources(top_docs: list):
-    """Render the 'View sources' expander with document metadata."""
-    with st.expander("View sources"):
-        for doc in top_docs:
-            meta = doc.metadata or {}
-            st.markdown(
-                f"**Chapter:** {meta.get('chapter', 'N/A')} &nbsp;|&nbsp; "
-                f"**Page:** {meta.get('book_page', 'N/A')} &nbsp;|&nbsp; "
-                f"**Book:** {meta.get('book_name', 'N/A')} &nbsp;|&nbsp; "
-                f"**Labels:** {', '.join(meta.get('labels', [])) if meta.get('labels') else 'N/A'}"
-            )
-            st.write(doc.page_content)
-            st.write("---")
-
-
 from services.observability import get_tracer
+from services.ratings import save_rating
+
+
+def format_sources(sources: list[dict]) -> str:
+    """Markdown list of sources, numbered like the [n] citations in the answer."""
+    blocks = []
+    for i, source in enumerate(sources, 1):
+        pages = source.get("book_pages") or ["N/A"]
+        page = f"p. {pages[0]}" if len(pages) == 1 else f"pp. {min(pages)}–{max(pages)}"
+        blocks.append(f"**[{i}] {source.get('chapter')} › {source.get('section')}** ({page})\n\n{source['text']}")
+    return "\n\n---\n\n".join(blocks)
+
+
+def render_sources(sources: list[dict]):
+    """Render the 'View sources' expander with the sections the answer cites."""
+    with st.expander("View sources"):
+        st.markdown(format_sources(sources))
+
 
 @st.fragment
-def render_rating(idx: int, subquery: str, trace_id: str | None = None):
+def render_rating(idx: int, subquery: str, answer: str, qdrant_client, trace_id: str | None = None):
     """Render the answer rating slider and submit button as an independent fragment."""
     rating_key = f"rating_{idx}_{hash(subquery)}"
     saved_rating = st.session_state.get("ratings", {}).get(subquery)
@@ -37,6 +40,11 @@ def render_rating(idx: int, subquery: str, trace_id: str | None = None):
         rating = st.slider("Rate this answer", 1, 10, default_val, key=rating_key)
     with col2:
         if st.button("Submit", key=f"submit_{rating_key}"):
+            try:
+                save_rating(qdrant_client, subquery, answer, rating, trace_id)
+            except Exception as exc:
+                st.error(f"Could not save your rating ({type(exc).__name__}). Please try again.")
+                return
             st.session_state["ratings"][subquery] = rating
             
             # Log score to Langfuse if tracing is enabled
@@ -81,16 +89,24 @@ def render_cache_badge(hit_type: str, similarity: float | None = None):
         st.success(f"⚡ **Semantic cache hit**{sim_str} — answer retrieved from similar past query.")
 
 
-def render_guardrail_badge(is_grounded: bool, explanation: str):
-    """Show grounded / hallucination warning badge below an answer."""
-    if is_grounded:
+def render_guardrail_badge(label: str, explanation: str):
+    """Show grounded / unverified / hallucination badge below an answer."""
+    if label == "GROUNDED":
         st.caption("✅ Guardrail: answer is grounded in retrieved sources.")
+    elif label == "UNVERIFIED":
+        st.warning(f"⚠️ **Not verified**: this answer was not checked against its sources. _{explanation}_")
     else:
         st.warning(
             f"⚠️ **Guardrail warning**: potential hallucination detected.\n\n"
             f"_{explanation}_\n\n"
             "Answer shown with caution — verify against sources."
         )
+
+
+def render_not_covered():
+    """Shown instead of an answer when nothing in the book matches the question."""
+    st.info("This doesn't seem to be covered in the textbook, so no answer was generated. "
+            "Try rephrasing if you think it should be.")
 
 
 def render_ragas_scores(scores):
